@@ -75,3 +75,27 @@ num_classes = len(class_names)
 - 训练采用随机面积裁剪与水平翻转；验证和测试采用短边缩放至 256 再中心裁剪 224。三个集合均按固定的 ImageNet RGB 均值和标准差归一化。同一预处理用于两种深度路线。
 - 加载器用各自的 `torch.Generator` 初始化采样及 worker；`num_workers=0` 时训练变换使用主进程的 PyTorch 随机数，请在程序入口调用 `torch.manual_seed(seed)`。重现实验需同时记录种子、设备与 worker 数。默认 `drop_last=False`，验证与测试包含尾批。
 - 如在 CUDA 环境加载输入，可按设备设置 `pin_memory=True`。macOS 下启用多 worker 时，请把训练程序入口放进 `if __name__ == "__main__":`。
+
+## 第 3 章端到端训练与权重交接
+
+安装仓库依赖并按第 1 章准备原图，在仓库根目录执行以下命令。默认按 Food-101、Imagenette 的顺序分别训练，也可追加 `--dataset food101` 或 `--dataset imagenette` 运行一套。复用 PJ2 时追加 `--raw-root "PJ2 项目中的 code/data/raw 目录"`。
+
+```bash
+python code/train_end_to_end.py --device cuda --epochs 10 --workers 4
+```
+
+- 各数据集独立设置 PyTorch 种子 42，沿用第 1 章的固定训练、验证划分与图像变换。批量 64，保留尾批，训练与验证分别使用 4 和 2 个常驻 worker。CUDA 使用 BF16 自动混合精度，CPU 可用 `--device cpu --workers 0` 运行 FP32。设备、worker 数与库版本变化可能影响数值。
+- 第 2 章模型工厂随机初始化 ResNet-18，全参数参与训练。使用交叉熵和 AdamW，初始学习率 0.001，权重衰减 0.01，按轮余弦退火，周期 10，最低学习率 0.00001。每轮验证时关闭梯度并切换到 eval，验证 Macro-F1 严格升高时保存，平分取最早轮次。
+- `results/end_to_end/{dataset}/` 下的 `history.csv` 记录各轮学习率、损失、准确率、Macro-F1 和训练加验证耗时（含加载和首轮进程启动）。训练指标汇总该轮各批更新前的输出，验证指标使用轮末同一模型。曲线见 `curves.png`，环境、样本数、选中轮次、文件名和 SHA-256 见 `summary.json`。
+- 交接文件为 `runs/food101_scratch_best.pt` 与 `runs/imagenette_scratch_best.pt`，按组内约定单独传递。第 4 章可沿用训练预算和验证规则。第 5 章收到文件后，核对相应摘要的 SHA-256，再在 code/ 下按如下方式加载。分类头顺序使用第 1 章返回的 class_names，测试预测由第 5 章统一生成。
+
+```python
+import torch
+from models import build_model
+
+checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+assert tuple(checkpoint["class_names"]) == tuple(class_names)
+model = build_model(len(class_names), pretrained=False, freeze_backbone=False)
+model.load_state_dict(checkpoint["model_state_dict"], strict=True)
+model.to(device).eval()
+```
